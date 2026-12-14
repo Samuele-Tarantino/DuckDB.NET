@@ -1,6 +1,5 @@
 using DuckDB.NET.Data.Connection;
 using DuckDB.NET.Data.Profiling.Statistics;
-using System.Linq;
 
 namespace DuckDB.NET.Data.PreparedStatement;
 
@@ -14,18 +13,18 @@ internal sealed class PreparedStatement : IDisposable
         this.statement = statement;
     }
 
-    public static IEnumerable<DuckDBResult> PrepareMultiple(DuckDBNativeConnection connection, string query, DuckDBParameterCollection parameters, bool useStreamingMode, Action<DuckDBStatementType>? statementValidator = null)
+    public static IEnumerable<StatementResult> PrepareMultiple(DuckDBNativeConnection connection, string query, DuckDBParameterCollection parameters, bool useStreamingMode, Action<DuckDBStatementType>? statementValidator = null)
     {
         var statementCount = NativeMethods.ExtractStatements.DuckDBExtractStatements(connection, query, out var extractedStatements);
 
         using (extractedStatements)
         {
             _ = ConnectionStatistics.TryGetFor(connection, out var stats);
-            // Initialize the query profiler for the entire batch of statements. The profiler will be responsible for tracking the execution of all statements within this batch.
-            var queryProfiler = stats?.CreateQueryProfiler(statementCount);
+            // One query profiler for the whole batch: it tracks the execution of all its statements.
+            var queryProfiler = stats?.CreateQueryProfiler((int)statementCount);
             queryProfiler?.StartTimer();
 
-            if (statementCount <= 0)
+            if (statementCount == 0)
             {
                 var error = NativeMethods.ExtractStatements.DuckDBExtractStatementsError(extractedStatements);
 
@@ -37,93 +36,114 @@ internal sealed class PreparedStatement : IDisposable
 
             try
             {
-
-                for (int index = 0; index < statementCount; index++)
+                for (ulong index = 0; index < statementCount; index++)
                 {
-                    var status = NativeMethods.ExtractStatements.DuckDBPrepareExtractedStatement(connection, extractedStatements, index, out var statement);
+                    var status = NativeMethods.ExtractStatements.DuckDBPrepareExtractedStatement(connection, extractedStatements, (long)index, out var statement);
 
-                    var statementProfiler = queryProfiler?.CreateStatementProfiler(index);
+                    var statementProfiler = queryProfiler?.CreateStatementProfiler((int)index);
 
                     if (status.IsSuccess())
                     {
                         using var preparedStatement = new PreparedStatement(statement);
                         preparedStatement.statementProfiler = statementProfiler;
+                        var statementType = NativeMethods.PreparedStatements.DuckDBPreparedStatementType(statement);
 
                         // Runs after this statement is prepared and before it is executed, so the validator sees the
                         // effects of the previous statements of the batch (e.g. a table they created).
-                        statementValidator?.Invoke(NativeMethods.PreparedStatements.DuckDBPreparedStatementType(statement));
+                        statementValidator?.Invoke(statementType);
 
                         var result = preparedStatement.Execute(parameters, useStreamingMode, connection);
 
-                        // Stop the query profiler after the last statement has been executed.
-                        // This ensures that the total execution time for the entire batch of statements is accurately captured
-                        // and not after the data retrieval of the last statement.
+                        // Stop the query profiler right after the last statement has been executed, so the total
+                        // time of the batch does not include the retrieval of the data of the last statement.
                         if (index == statementCount - 1)
                         {
                             queryProfiler?.StopTimer();
                         }
 
-                        yield return result;
+                        yield return new StatementResult(result, statementType);
                     }
                     else
                     {
-                        var errorMessage = NativeMethods.PreparedStatements.DuckDBPrepareError(statement);
-
-                        if (string.IsNullOrEmpty(errorMessage))
-                        {
-                            errorMessage = "DuckDBQuery failed";
-                        }
-
-                        // Initialize the statement profiler for the current statement. This allows for detailed profiling of each individual statement within the batch
-                        statementProfiler?.SetState(status, errorMessage);
-
-                        throw new DuckDBException(errorMessage, UdfExceptionStore.Retrieve(connection));
+                        var exception = PrepareFailed(statement, connection);
+                        statementProfiler?.SetState(status, exception.Message);
+                        throw exception;
                     }
                 }
             }
             finally
             {
-                // Ensure that the query profiler is stopped in case of any exceptions during statement preparation or execution.
+                // Also stops the profiler when preparing or executing a statement throws.
                 queryProfiler?.StopTimer();
             }
         }
     }
 
+    /// <summary>
+    /// Prepares a command that holds exactly one statement, to be executed many times. A command of several statements
+    /// returns null: a later statement can depend on an earlier one having run, so each is prepared just before it runs.
+    /// </summary>
+    public static PreparedStatementEntry? PrepareSingle(DuckDBNativeConnection connection, string query)
+    {
+        var statementCount = NativeMethods.ExtractStatements.DuckDBExtractStatements(connection, query, out var extractedStatements);
+
+        using (extractedStatements)
+        {
+            if (statementCount == 0)
+            {
+                var error = NativeMethods.ExtractStatements.DuckDBExtractStatementsError(extractedStatements);
+                throw new DuckDBException(string.IsNullOrEmpty(error) ? "The command text holds no statement to prepare" : error);
+            }
+
+            if (statementCount != 1)
+            {
+                return null;
+            }
+
+            var status = NativeMethods.ExtractStatements.DuckDBPrepareExtractedStatement(connection, extractedStatements, 0, out var statement);
+
+            if (!status.IsSuccess())
+            {
+                using (statement)
+                {
+                    throw PrepareFailed(statement, connection);
+                }
+            }
+
+            try
+            {
+                return new PreparedStatementEntry(statement);
+            }
+            catch
+            {
+                statement.Dispose();
+                throw;
+            }
+        }
+    }
+
+    private static DuckDBException PrepareFailed(DuckDBPreparedStatement statement, DuckDBNativeConnection connection)
+    {
+        var errorMessage = NativeMethods.PreparedStatements.DuckDBPrepareError(statement);
+
+        if (string.IsNullOrEmpty(errorMessage))
+        {
+            errorMessage = "DuckDBQuery failed";
+        }
+
+        return new DuckDBException(errorMessage, UdfExceptionStore.Retrieve(connection));
+    }
+
     private DuckDBResult Execute(DuckDBParameterCollection parameterCollection, bool useStreamingMode, DuckDBNativeConnection connection)
     {
-        // Start the statement profiler timer to measure the execution time of this statement.
-        // The profiler will also capture any relevant metrics or state changes during execution.
-        var profiler = this.statementProfiler;
+        var profiler = statementProfiler;
         profiler?.StartTimer();
 
         try
         {
-            BindParameters(statement, parameterCollection);
+            BindParameters(statement, parameterCollection, null);
 
-            var status = useStreamingMode
-                ? NativeMethods.PreparedStatements.DuckDBExecutePreparedStreaming(statement, out var queryResult)
-                : NativeMethods.PreparedStatements.DuckDBExecutePrepared(statement, out queryResult);
-
-            if (!status.IsSuccess())
-            {
-                var errorMessage = NativeMethods.Query.DuckDBResultError(ref queryResult);
-                var errorType = NativeMethods.Query.DuckDBResultErrorType(ref queryResult);
-
-                profiler?.SetState(status, errorType, string.IsNullOrEmpty(errorMessage) ? "DuckDB execution failed" : errorMessage);
-
-                try
-                {
-                    queryResult.ThrowOnError(connection, "DuckDB execution failed");
-                }
-                finally
-                {
-                    queryResult.Close();
-                }
-            }
-
-            profiler?.AcquireMetrics();
-
-            return queryResult;
+            return Execute(statement, useStreamingMode, connection, profiler);
         }
         finally
         {
@@ -131,9 +151,42 @@ internal sealed class PreparedStatement : IDisposable
         }
     }
 
-    private static void BindParameters(DuckDBPreparedStatement preparedStatement, DuckDBParameterCollection parameterCollection)
+    internal static DuckDBResult Execute(DuckDBPreparedStatement statement, bool useStreamingMode, DuckDBNativeConnection connection, StatementProfiler? profiler = null)
     {
-        var expectedParameters = NativeMethods.PreparedStatements.DuckDBParams(preparedStatement);
+        var status = useStreamingMode
+            ? NativeMethods.PreparedStatements.DuckDBExecutePreparedStreaming(statement, out var queryResult)
+            : NativeMethods.PreparedStatements.DuckDBExecutePrepared(statement, out queryResult);
+
+        if (!status.IsSuccess())
+        {
+            var errorMessage = NativeMethods.Query.DuckDBResultError(ref queryResult);
+            var errorType = NativeMethods.Query.DuckDBResultErrorType(ref queryResult);
+
+            profiler?.SetState(status, errorType, string.IsNullOrEmpty(errorMessage) ? "DuckDB execution failed" : errorMessage);
+
+            try
+            {
+                queryResult.ThrowOnError(connection, "DuckDB execution failed");
+            }
+            finally
+            {
+                queryResult.Close();
+            }
+        }
+
+        profiler?.AcquireMetrics();
+
+        return queryResult;
+    }
+
+    /// <summary>
+    /// Binds the parameters of the collection to the statement. With an entry, the parameter count, the type of each
+    /// parameter and the index of each name come from what the entry read when it was prepared; without one, they
+    /// are asked of DuckDB.
+    /// </summary>
+    internal static void BindParameters(DuckDBPreparedStatement preparedStatement, DuckDBParameterCollection parameterCollection, PreparedStatementEntry? entry)
+    {
+        var expectedParameters = entry?.ParameterCount ?? NativeMethods.PreparedStatements.DuckDBParams(preparedStatement);
         if (parameterCollection.Count < expectedParameters)
         {
             throw new InvalidOperationException($"Invalid number of parameters. Expected {expectedParameters}, got {parameterCollection.Count}");
@@ -159,10 +212,9 @@ internal sealed class PreparedStatement : IDisposable
             for (var i = 0; i < count; i++)
             {
                 var param = parameterCollection[i];
-                var state = NativeMethods.PreparedStatements.DuckDBBindParameterIndex(preparedStatement, out var index, param.ParameterName);
-                if (state.IsSuccess())
+                if (TryGetParameterIndex(preparedStatement, param.ParameterName, entry, out var index))
                 {
-                    BindParameter(preparedStatement, index, param);
+                    BindParameter(preparedStatement, index, param, entry);
                 }
             }
         }
@@ -171,17 +223,39 @@ internal sealed class PreparedStatement : IDisposable
             for (var i = 0; i < expectedParameters; ++i)
             {
                 var param = parameterCollection[i];
-                BindParameter(preparedStatement, i + 1, param);
+                BindParameter(preparedStatement, i + 1, param, entry);
             }
         }
     }
 
-    private static void BindParameter(DuckDBPreparedStatement preparedStatement, long index, DuckDBParameter parameter)
+    private static bool TryGetParameterIndex(DuckDBPreparedStatement preparedStatement, string name, PreparedStatementEntry? entry, out long index)
     {
-        using var parameterLogicalType = NativeMethods.PreparedStatements.DuckDBParamLogicalType(preparedStatement, index);
-        var duckDBType = NativeMethods.LogicalType.DuckDBGetTypeId(parameterLogicalType);
+        if (entry is not null)
+        {
+            return entry.TryGetParameterIndex(name, out index);
+        }
 
-        using var duckDBValue = parameter.Value.ToDuckDBValue(parameterLogicalType, duckDBType, parameter.DbType);
+        var found = NativeMethods.PreparedStatements.DuckDBBindParameterIndex(preparedStatement, out var nativeIndex, name).IsSuccess();
+        index = nativeIndex;
+        return found;
+    }
+
+    private static void BindParameter(DuckDBPreparedStatement preparedStatement, long index, DuckDBParameter parameter, PreparedStatementEntry? entry)
+    {
+        if (entry is not null)
+        {
+            var (logicalType, duckDBType) = entry.GetParameterType(index);
+            BindValue(preparedStatement, index, parameter, logicalType, duckDBType);
+            return;
+        }
+
+        using var parameterLogicalType = NativeMethods.PreparedStatements.DuckDBParamLogicalType(preparedStatement, index);
+        BindValue(preparedStatement, index, parameter, parameterLogicalType, NativeMethods.LogicalType.DuckDBGetTypeId(parameterLogicalType));
+    }
+
+    private static void BindValue(DuckDBPreparedStatement preparedStatement, long index, DuckDBParameter parameter, DuckDBLogicalType logicalType, DuckDBType duckDBType)
+    {
+        using var duckDBValue = parameter.Value.ToDuckDBValue(logicalType, duckDBType, parameter.AssignedDbType, new ParameterLabel(index, parameter.ParameterName));
 
         var result = NativeMethods.PreparedStatements.DuckDBBindValue(preparedStatement, index, duckDBValue);
 

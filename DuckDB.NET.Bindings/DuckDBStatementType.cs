@@ -30,7 +30,7 @@ public enum DuckDBStatementType
     Attach,
     Detach,
     Multi,
-    CopyDatabase,
-    UpdateExtensions,
-    MergeInto,
+    CopyDatabase = 28,
+    UpdateExtensions = 29,
+    MergeInto = 30,
 }

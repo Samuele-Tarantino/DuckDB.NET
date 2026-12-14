@@ -18,7 +18,7 @@ public class MapParameterTests(DuckDBDatabaseFixture db) : DuckDBTestBase(db)
         new("short", "SmallInt", typeof(short), faker => faker.Random.Short(), value => value),
         new("int", "int", typeof(int), faker => faker.Random.Int(), value => value),
         new("long", "BigInt", typeof(long), faker => faker.Random.Long(), value => value),
-        new("hugeint", "HugeInt", typeof(BigInteger), faker => BigInteger.Subtract(DuckDBHugeInt.HugeIntMaxValue, faker.Random.Int(min: 0)), value => value),
+        new("hugeint", "HugeInt", typeof(BigInteger), faker => BigInteger.Subtract(DuckDBHugeInt.HugeIntMaxValue, faker.Random.Int(min: 0)), value => value is BigInteger big ? (Int128)big : value),
         new("byte", "UTinyInt", typeof(byte), faker => faker.Random.Byte(), value => value),
         new("ushort", "USmallInt", typeof(ushort), faker => faker.Random.UShort(), value => value),
         new("uint", "UInteger", typeof(uint), faker => faker.Random.UInt(), value => value),

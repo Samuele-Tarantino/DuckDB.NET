@@ -1,34 +1,43 @@
-﻿namespace DuckDB.NET.Data.DataChunk.Reader;
+﻿using System.Runtime.CompilerServices;
 
-internal sealed class ListVectorDataReader : VectorDataReaderBase
+namespace DuckDB.NET.Data.DataChunk.Reader;
+
+// How the items of a List<T> are read without a box (CreateBuilder and the builders) is in
+// ListVectorDataReader.Builders.cs.
+internal sealed partial class ListVectorDataReader : VectorDataReaderBase
 {
     private readonly ulong arraySize;
-    private readonly VectorDataReaderBase listDataReader;
+    private readonly VectorDataReaderBase itemReader;
 
-    public bool IsList => DuckDBType == DuckDBType.List;
+    // What GetList found out about the type it was asked for last. It is worked out once per type it is asked for,
+    // as a column is read as the same type row after row.
+    private Type? planType;
+    private ListPlan plan;
 
-    internal unsafe ListVectorDataReader(IntPtr vector, void* dataPointer, ulong* validityMaskPointer, DuckDBType columnType, DuckDBLogicalType logicalColumnType, string columnName) 
-                    : base(dataPointer, validityMaskPointer, columnType, columnName)
+    private bool IsList => DuckDBType == DuckDBType.List;
+
+    internal unsafe ListVectorDataReader(IntPtr vector, void* dataPointer, ulong* validityMaskPointer, DuckDBType columnType, DuckDBLogicalType logicalColumnType, string columnName)
+        : base(dataPointer, validityMaskPointer, columnType, columnName)
     {
         using var childType = IsList ? NativeMethods.LogicalType.DuckDBListTypeChildType(logicalColumnType) : NativeMethods.LogicalType.DuckDBArrayTypeChildType(logicalColumnType);
 
         var childVector = IsList ? NativeMethods.Vectors.DuckDBListVectorGetChild(vector) : NativeMethods.Vectors.DuckDBArrayVectorGetChild(vector);
 
         arraySize = IsList ? 0 : (ulong)NativeMethods.LogicalType.DuckDBArrayVectorGetSize(logicalColumnType);
-        listDataReader = VectorDataReaderFactory.CreateReader(childVector, childType, columnName);
+        itemReader = VectorDataReaderFactory.CreateReader(childVector, childType, columnName);
     }
 
     protected override Type GetColumnType()
     {
-        return typeof(List<>).MakeGenericType(listDataReader.ClrType);
+        return typeof(List<>).MakeGenericType(itemReader.ClrType);
     }
 
     protected override Type GetColumnProviderSpecificType()
     {
-        return typeof(List<>).MakeGenericType(listDataReader.ProviderSpecificClrType);
+        return typeof(List<>).MakeGenericType(itemReader.ProviderSpecificClrType);
     }
 
-    internal override unsafe object GetValue(ulong offset, Type targetType)
+    internal override unsafe object GetValueCore(ulong offset, Type targetType)
     {
         switch (DuckDBType)
         {
@@ -41,79 +50,119 @@ internal sealed class ListVectorDataReader : VectorDataReaderBase
             case DuckDBType.Array:
                 return GetList(targetType, offset * arraySize, arraySize);
             default:
-                return base.GetValue(offset, targetType);
+                return base.GetValueCore(offset, targetType);
         }
     }
 
-    private object GetList(Type returnType, ulong listOffset, ulong length)
+    private object GetList(Type targetType, ulong listOffset, ulong length)
     {
-        if (!returnType.IsGenericType)
+        if (targetType != planType)
         {
-            throw new InvalidCastException($"Cannot read column {ColumnName} as {returnType.Name}. Use a generic list with a concrete element type, or GetValue().");
+            plan = CreatePlan(targetType);
+            planType = targetType;
         }
 
-        var listType = returnType.GetGenericArguments()[0];
+        // Three paths:
+        // - a List<T> with a builder: created by the builder, with room for every item;
+        // - a class derived from List<T> with a builder: created as itself and filled by the builder (GetOtherList);
+        // - any other collection, or a List<T> or derived class without a builder: filled through IList (GetOtherList,
+        //   FillBoxedList).
+        if (plan.IsExactList)
+        {
+            return plan.Builder!.Build(null, itemReader, listOffset, length);
+        }
 
-        if (listType == typeof(object))
+        return GetOtherList(targetType, listOffset, length);
+    }
+
+    // Any type but a List<T> with a builder: created as itself, and filled by the builder if it has one.
+    private IList GetOtherList(Type targetType, ulong listOffset, ulong length)
+    {
+        // CreatePlan refused a type that cannot be created or is not an IList.
+        var list = (IList)Activator.CreateInstance(targetType)!;
+
+        if (plan.Builder != null)
+        {
+            return plan.Builder.Build(list, itemReader, listOffset, length);
+        }
+
+        return FillBoxedList(list, listOffset, length);
+    }
+
+    // Without a builder: each item is read as an object of the plan's ItemType and added through IList.
+    private IList FillBoxedList(IList result, ulong listOffset, ulong length)
+    {
+        for (ulong i = 0; i < length; i++)
+        {
+            var childOffset = listOffset + i;
+
+            if (itemReader.IsValid(childOffset))
+            {
+                result.Add(itemReader.GetValue(childOffset, plan.ItemType));
+            }
+            else
+            {
+                if (!plan.AllowNulls)
+                {
+                    throw ListContainsNull();
+                }
+
+                result.Add(null);
+            }
+        }
+
+        return result;
+    }
+
+    // Used by FillBoxedList and by ValueListBuilder.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static InvalidCastException ListContainsNull() => new("The list contains null value");
+
+    // Not inlined, so that GetList does not set up a native-call frame on every row (Reader/DESIGN.md).
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private ListPlan CreatePlan(Type targetType)
+    {
+        // The element type is that of the List<T> the target is or derives from, so a class that is not generic itself,
+        // or whose type argument is not the element type, is read by its base. Another type (a Collection<T>) gives its
+        // own type argument, and one with none is refused.
+        var listBase = targetType.FindGenericBase(typeof(List<>));
+
+        if (listBase == null && !targetType.IsGenericType)
+        {
+            throw new InvalidCastException($"Cannot read column {ColumnName} as {targetType.Name}. Use a List<T>, a class derived from one, or another generic collection with a concrete element type; or use GetValue().");
+        }
+
+        var elementType = (listBase ?? targetType).GetGenericArguments()[0];
+
+        if (elementType == typeof(object))
         {
             throw new InvalidCastException($"Cannot read column {ColumnName} as a list of object. Use a list with a concrete element type, or GetValue().");
         }
 
-        var allowNulls = listType.AllowsNullValue(out _, out var nullableType);
-
-        var list = Activator.CreateInstance(returnType) as IList
-                   ?? throw new ArgumentException($"The type '{returnType.Name}' specified in parameter {nameof(returnType)} cannot be instantiated as an IList.");
-
-        //Special case for specific types to avoid boxing
-        return list switch
+        // Any target but a List<T> is created as itself, so it has to be a class that can be created and filled.
+        if (targetType.IsInterface || targetType.IsAbstract)
         {
-            List<int> theList => BuildList(theList),
-            List<int?> theList => BuildList(theList),
-            List<float> theList => BuildList(theList),
-            List<float?> theList => BuildList(theList),
-            List<double> theList => BuildList(theList),
-            List<double?> theList => BuildList(theList),
-            List<decimal> theList => BuildList(theList),
-            List<decimal?> theList => BuildList(theList),
-            _ => BuildListCommon(list, nullableType ?? listType)
-        };
-
-        List<T> BuildList<T>(List<T> result)
-        {
-            for (ulong i = 0; i < length; i++)
-            {
-                var childOffset = listOffset + i;
-                if (listDataReader.IsValid(childOffset))
-                {
-                    var item = listDataReader.GetValueStrict<T>(childOffset);
-                    result.Add(item);
-                }
-                else
-                {
-                    result.Add(allowNulls ? default! : throw new InvalidCastException("The list contains null value"));
-                }
-            }
-            return result;
+            throw new InvalidCastException($"Cannot read column {ColumnName} as {targetType.Name}: it is an interface or an abstract class.");
         }
 
-        IList BuildListCommon(IList result, Type targetType)
+        if (!typeof(IList).IsAssignableFrom(targetType))
         {
-            for (ulong i = 0; i < length; i++)
-            {
-                var childOffset = listOffset + i;
-                if (listDataReader.IsValid(childOffset))
-                {
-                    var item = listDataReader.GetValue(childOffset, targetType);
-                    result.Add(item);
-                }
-                else
-                {
-                    result.Add(allowNulls ? null : throw new InvalidCastException("The list contains null value"));
-                }
-            }
-            return result;
+            throw new InvalidCastException($"Cannot read column {ColumnName} as {targetType.Name}: it is not an IList.");
         }
+
+        var allowNulls = elementType.AllowsNullValue(out _, out var underlyingType);
+
+        // Only a List<T> or a class derived from one has a builder, and none where no code can be made at run time for
+        // an element type that CreateBuilder does not name.
+        var builder = listBase != null ? CreateBuilder(elementType) : null;
+
+        return new ListPlan(builder, builder != null && listBase == targetType, underlyingType ?? elementType, allowNulls);
     }
+
+    // Builder reads the items of a List<T> on the typed path, or is null. IsExactList: the target is List<T> itself,
+    // which the builder creates. ItemType is the type an item is read as on the object path: the element type, or
+    // the type under a nullable one.
+    private readonly record struct ListPlan(ListBuilder? Builder, bool IsExactList, Type ItemType, bool AllowNulls);
 
     internal override void Reset(IntPtr vector)
     {
@@ -121,12 +170,12 @@ internal sealed class ListVectorDataReader : VectorDataReaderBase
         var childVector = IsList
             ? NativeMethods.Vectors.DuckDBListVectorGetChild(vector)
             : NativeMethods.Vectors.DuckDBArrayVectorGetChild(vector);
-        listDataReader.Reset(childVector);
+        itemReader.Reset(childVector);
     }
 
     public override void Dispose()
     {
-        listDataReader.Dispose();
+        itemReader.Dispose();
         base.Dispose();
     }
 }

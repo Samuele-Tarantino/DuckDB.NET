@@ -1,4 +1,5 @@
 ﻿using System.Globalization;
+using System.Reflection;
 using DuckDB.NET.Data.Common;
 using FluentAssertions.Common;
 
@@ -121,9 +122,9 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
 
         using (var appender = Connection.CreateAppender("blobAppenderTest"))
         {
-            appender.CreateRow().AppendValue(1).AppendValue(bytes).EndRow();
-            appender.CreateRow().AppendValue(10).AppendValue(span).EndRow();
-            appender.CreateRow().AppendValue(2).AppendValue((byte[])null).EndRow();
+            appender.CreateRow().AppendValue((int?)1).AppendValue(bytes).EndRow();
+            appender.CreateRow().AppendValue((int?)10).AppendValue(span).EndRow();
+            appender.CreateRow().AppendValue((int?)2).AppendValue((byte[])null).EndRow();
         }
 
         Command.CommandText = "Select b from blobAppenderTest";
@@ -144,6 +145,92 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
 
         dataReader.Read();
         dataReader.IsDBNull(0).Should().BeTrue();
+    }
+
+    [Fact]
+    public void EmptyByteArrayIsEmptyBlobAndDefaultSpanIsNull()
+    {
+        // Only a BLOB column, ordered by rowid: an integer literal such as AppendValue(1) binds to the sbyte? overload,
+        // which the low-level appender would write into one byte of an INTEGER slot.
+        Command.CommandText = "CREATE TABLE blobAppenderEmptyTest(b blob)";
+        Command.ExecuteNonQuery();
+
+        using (var appender = Connection.CreateAppender("blobAppenderEmptyTest"))
+        {
+            appender.CreateRow().AppendValue(Array.Empty<byte>()).EndRow();
+            appender.CreateRow().AppendValue(new Span<byte>(Array.Empty<byte>())).EndRow();
+            appender.CreateRow().AppendValue(default(Span<byte>)).EndRow();
+        }
+
+        var results = Connection.Query<(bool IsNull, long? Length)>(
+            "SELECT b IS NULL, octet_length(b) FROM blobAppenderEmptyTest ORDER BY rowid").ToList();
+
+        results.Should().Equal((false, 0L), (false, 0L), (true, null));
+    }
+
+    [Fact]
+    public void UnsignedHugeIntAboveSignedHugeIntRange()
+    {
+        // Only UHUGEINT columns, ordered by rowid: the low-level appender does no type checking.
+        Command.CommandText = "CREATE TABLE uhugeintAppenderTest(a UHUGEINT, b UHUGEINT[])";
+        Command.ExecuteNonQuery();
+
+        BigInteger?[] values =
+        [
+            BigInteger.Zero,
+            DuckDBHugeInt.HugeIntMaxValue,
+            BigInteger.Pow(2, 127) + 42,
+            DuckDBUHugeInt.HugeIntMaxValue,
+        ];
+
+        using (var appender = Connection.CreateAppender("uhugeintAppenderTest"))
+        {
+            foreach (var value in values)
+            {
+                appender.CreateRow().AppendValue(value).AppendValue(new List<BigInteger> { value.Value, value.Value }).EndRow();
+            }
+        }
+
+        Command.CommandText = "SELECT a, b, a::VARCHAR FROM uhugeintAppenderTest ORDER BY rowid";
+        using var reader = Command.ExecuteReader();
+
+        foreach (var value in values)
+        {
+            reader.Read().Should().BeTrue();
+            reader.GetFieldValue<BigInteger>(0).Should().Be(value.Value);
+            reader.GetFieldValue<List<BigInteger>>(1).Should().Equal(value.Value, value.Value);
+            reader.GetString(2).Should().Be(value.Value.ToString());
+        }
+
+        reader.Read().Should().BeFalse();
+    }
+
+    [Fact]
+    public void UnsignedHugeIntRejectsValuesOutOfRange()
+    {
+        Command.CommandText = "CREATE TABLE uhugeintAppenderRangeTest(a UHUGEINT)";
+        Command.ExecuteNonQuery();
+
+        BigInteger? negative = BigInteger.MinusOne;
+        BigInteger? tooLarge = DuckDBUHugeInt.HugeIntMaxValue + 1;
+        BigInteger? valid = BigInteger.Pow(2, 127);
+
+        using (var appender = Connection.CreateAppender("uhugeintAppenderRangeTest"))
+        {
+            var row = appender.CreateRow();
+
+            row.Invoking(r => r.AppendValue(negative)).Should().Throw<ArgumentOutOfRangeException>();
+            row.Invoking(r => r.AppendValue(tooLarge)).Should().Throw<ArgumentOutOfRangeException>();
+
+            row.AppendValue(valid).EndRow();
+        }
+
+        Command.CommandText = "SELECT a::VARCHAR FROM uhugeintAppenderRangeTest";
+        using var reader = Command.ExecuteReader();
+
+        reader.Read().Should().BeTrue();
+        reader.GetString(0).Should().Be(valid.Value.ToString());
+        reader.Read().Should().BeFalse();
     }
 
     [Fact]
@@ -248,7 +335,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
     [Fact]
     public void HighScaleDecimals()
     {
-        // Scale 30 exceeds .NET decimal's max scale (28), exercising the BigInteger rescaling
+        // Scale 30 exceeds .NET decimal's max scale (28), exercising the 128-bit rescaling
         // path in DecimalVectorDataWriter. Before the fix, this would crash with IndexOutOfRangeException.
         Command.CommandText = "CREATE TABLE managedAppenderHighScaleDecimals(value DECIMAL(38, 30))";
         Command.ExecuteNonQuery();
@@ -368,6 +455,108 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         }
     }
 
+    // Pins that a DateOnly, TimeOnly, DuckDBDateOnly or DuckDBTimeOnly argument, nullable or not, compiles through the
+    // row interface (the DuckDB types convert only explicitly to DateOnly and TimeOnly, so each binds to its own
+    // overload) and that each stores the right value. Which conversion path a value takes cannot be seen from the
+    // values it stores, except for a value DateOnly or TimeOnly cannot hold: an infinity and 24:00:00 would throw if
+    // they went through the conversion.
+    [Fact]
+    public void DateAndTimeValuesThroughTheRowInterface()
+    {
+        Command.CommandText = "CREATE TABLE managedAppenderDateTimeOnly(a DATE, b TIME, c DATE, d TIME)";
+        Command.ExecuteNonQuery();
+
+        var date = new DateOnly(2024, 2, 29);
+        var time = new TimeOnly(13, 14, 15, 123);
+        DuckDBDateOnly duckDBDate = new DateOnly(1969, 7, 20);
+        DuckDBTimeOnly duckDBTime = new TimeOnly(20, 17, 40);
+        DateOnly? nullDate = null;
+        TimeOnly? nullTime = null;
+        DuckDBDateOnly? nullDuckDBDate = null;
+        DuckDBTimeOnly? nullDuckDBTime = null;
+
+        using (var appender = Connection.CreateAppender("managedAppenderDateTimeOnly"))
+        {
+            // The calls go through the interface, which is what CreateRow returns.
+            IDuckDBAppenderRow row = appender.CreateRow();
+            row.AppendValue(date).AppendValue(time).AppendValue(duckDBDate).AppendValue(duckDBTime).EndRow();
+
+            row = appender.CreateRow();
+            row.AppendValue((DateOnly?)date).AppendValue((TimeOnly?)time)
+               .AppendValue((DuckDBDateOnly?)duckDBDate).AppendValue((DuckDBTimeOnly?)duckDBTime).EndRow();
+
+            row = appender.CreateRow();
+            row.AppendValue(nullDate).AppendValue(nullTime).AppendValue(nullDuckDBDate).AppendValue(nullDuckDBTime).EndRow();
+
+            row = appender.CreateRow();
+            row.AppendValue(date).AppendValue(time).AppendValue(DuckDBDateOnly.PositiveInfinity)
+               .AppendValue(new DuckDBTimeOnly(24, 0, 0)).EndRow();
+        }
+
+        Command.CommandText = "SELECT a, b, c, d FROM managedAppenderDateTimeOnly ORDER BY rowid";
+        using var reader = Command.ExecuteReader();
+
+        for (var i = 0; i < 2; i++)
+        {
+            reader.Read().Should().BeTrue();
+            reader.GetFieldValue<DateOnly>(0).Should().Be(date);
+            reader.GetFieldValue<TimeOnly>(1).Should().Be(time);
+            reader.GetFieldValue<DateOnly>(2).Should().Be(new DateOnly(1969, 7, 20));
+            reader.GetFieldValue<TimeOnly>(3).Should().Be(new TimeOnly(20, 17, 40));
+        }
+
+        reader.Read().Should().BeTrue();
+        for (var column = 0; column < 4; column++)
+        {
+            reader.IsDBNull(column).Should().BeTrue();
+        }
+
+        reader.Read().Should().BeTrue();
+        reader.GetFieldValue<DuckDBDateOnly>(2).IsPositiveInfinity.Should().BeTrue();
+        reader.GetFieldValue<DuckDBTimeOnly>(3).Should().Be(new DuckDBTimeOnly(24, 0, 0));
+
+        reader.Read().Should().BeFalse();
+    }
+
+    // An implicit conversion from DuckDBDateOnly to DateOnly, or from DuckDBTimeOnly to TimeOnly, would make
+    // AppendValue(DateOnly?) and AppendValue(DuckDBDateOnly?) ambiguous for a non-nullable argument, and it can throw.
+    [Fact]
+    public void DuckDBDateAndTimeConvertOnlyExplicitlyToDateOnlyAndTimeOnly()
+    {
+        static IEnumerable<string> Operators(Type from, Type to) =>
+            from.GetMethods().Where(m => m.Name.StartsWith("op_") && m.ReturnType == to && m.GetParameters().Single().ParameterType == from).Select(m => m.Name);
+
+        Operators(typeof(DuckDBDateOnly), typeof(DateOnly)).Should().Equal("op_Explicit");
+        Operators(typeof(DuckDBTimeOnly), typeof(TimeOnly)).Should().Equal("op_Explicit");
+    }
+
+    // The stored values cannot show which overload a call reached: a DateOnly sent to AppendValue(DuckDBDateOnly?)
+    // stores the same date, only through the slower conversion. A recording row shows the overload itself.
+    [Fact]
+    public void DateAndTimeValuesReachTheOverloadOfTheirOwnType()
+    {
+        var row = DispatchProxy.Create<IDuckDBAppenderRow, RecordingAppenderRow>();
+        var recording = (RecordingAppenderRow)(object)row;
+
+        row.AppendValue(new DateOnly(2024, 2, 29));
+        row.AppendValue(new TimeOnly(13, 14, 15));
+        row.AppendValue(new DuckDBDateOnly(2024, 2, 29));
+        row.AppendValue(new DuckDBTimeOnly(13, 14, 15));
+
+        recording.ParameterTypes.Should().Equal(typeof(DateOnly?), typeof(TimeOnly?), typeof(DuckDBDateOnly?), typeof(DuckDBTimeOnly?));
+    }
+
+    public class RecordingAppenderRow : DispatchProxy
+    {
+        public List<Type> ParameterTypes { get; } = [];
+
+        protected override object Invoke(MethodInfo targetMethod, object[] args)
+        {
+            ParameterTypes.Add(targetMethod.GetParameters().Single().ParameterType);
+            return this;
+        }
+    }
+
     [Fact]
     public void EnumValues()
     {
@@ -477,7 +666,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
             var row = appender.CreateRow();
             row
                 .AppendValue(false)
-                .AppendValue(1)
+                .AppendValue((sbyte?)1)
                 .AppendValue(Guid.NewGuid())
                 .EndRow();
         }).Should().Throw<InvalidOperationException>();
@@ -705,8 +894,8 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
 
         using (var appender = Connection.CreateAppender("tbl"))
         {
-            appender.CreateRow().AppendValue((int?)2).AppendValue(2).AppendDefault().EndRow();
-            appender.CreateRow().AppendDefault().AppendValue(2).AppendDefault().EndRow();
+            appender.CreateRow().AppendValue((int?)2).AppendValue((int?)2).AppendDefault().EndRow();
+            appender.CreateRow().AppendDefault().AppendValue((int?)2).AppendDefault().EndRow();
         }
 
         Command.CommandText = "Select * from tbl";
@@ -870,6 +1059,29 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
     }
 
     [Fact]
+    public void NumericValueForNonNumericColumnThrows()
+    {
+        Command.CommandText = "CREATE TABLE managedAppenderNumericToVarchar(a VARCHAR, b INTEGER)";
+        Command.ExecuteNonQuery();
+
+        using (var appender = Connection.CreateAppender("managedAppenderNumericToVarchar"))
+        {
+            appender.CreateRow().AppendValue("completed").AppendValue((int?)1).EndRow();
+
+            var row = appender.CreateRow();
+            row.Invoking(r => r.AppendValue((int?)5))
+                .Should().Throw<InvalidOperationException>()
+                .WithMessage("Cannot write Int32 to Varchar column");
+
+            row.Invoking(r => r.AppendValue((double?)5))
+                .Should().Throw<InvalidOperationException>()
+                .WithMessage("Cannot write Double to Varchar column");
+        }
+
+        VerifyOnlyCompletedRowWritten("managedAppenderNumericToVarchar");
+    }
+
+    [Fact]
     public void CreateRowWithoutValuesIsNotWrittenOnDispose()
     {
         Command.CommandText = "CREATE TABLE managedAppenderCreateRowNoValues(a VARCHAR, b INTEGER)";
@@ -935,7 +1147,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         using (var appender = Connection.CreateAppender(table))
         {
             var row = appender.CreateRow();
-            row.Invoking(r => r.AppendValue(new List<object?> { null, "bad" })).Should().Throw<InvalidOperationException>();
+            row.Invoking(r => r.AppendValue(new List<object> { null, "bad" })).Should().Throw<InvalidOperationException>();
 
             row.AppendValue(new List<int> { 1, 2 }).AppendValue("retried").EndRow();
         }
@@ -961,7 +1173,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         using (var appender = Connection.CreateAppender(table))
         {
             var row = appender.CreateRow();
-            row.Invoking(r => r.AppendValue(new List<object?> { null, "bad" })).Should().Throw<InvalidOperationException>();
+            row.Invoking(r => r.AppendValue(new List<object> { null, "bad" })).Should().Throw<InvalidOperationException>();
 
             row.AppendValue(new List<List<int>> { new() { 1, 2 }, new() { 3, 4 } }).AppendValue("retried").EndRow();
         }
@@ -988,7 +1200,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         using (var appender = Connection.CreateAppender("managedAppenderListRetryGrows"))
         {
             var row = appender.CreateRow();
-            row.Invoking(r => r.AppendValue(new List<object?> { null, "bad" })).Should().Throw<InvalidOperationException>();
+            row.Invoking(r => r.AppendValue(new List<object> { null, "bad" })).Should().Throw<InvalidOperationException>();
 
             row.AppendValue(items).AppendValue("retried").EndRow();
         }
@@ -1013,7 +1225,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         using (var appender = Connection.CreateAppender("managedAppenderListOfArraysRetryGrows"))
         {
             var row = appender.CreateRow();
-            row.Invoking(r => r.AppendValue(new List<object?> { null, "bad" })).Should().Throw<InvalidOperationException>();
+            row.Invoking(r => r.AppendValue(new List<object> { null, "bad" })).Should().Throw<InvalidOperationException>();
 
             row.AppendValue(items).AppendValue("retried").EndRow();
         }
@@ -1188,7 +1400,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
             appender.CreateRow().AppendValue(new List<int> { 1 }).AppendValue("completed").EndRow();
 
             var row = appender.CreateRow();
-            row.Invoking(r => r.AppendValue(new List<object?> { 5, "bad" })).Should().Throw<InvalidOperationException>();
+            row.Invoking(r => r.AppendValue(new List<object> { 5, "bad" })).Should().Throw<InvalidOperationException>();
         }
 
         Command.CommandText = "SELECT a, b FROM managedAppenderIncompleteList";
@@ -1210,7 +1422,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
             appender.CreateRow().AppendValue(new List<int> { 1, 2 }).AppendValue("completed").EndRow();
 
             var row = appender.CreateRow();
-            row.Invoking(r => r.AppendValue(new List<object?> { null, "bad" })).Should().Throw<InvalidOperationException>();
+            row.Invoking(r => r.AppendValue(new List<object> { null, "bad" })).Should().Throw<InvalidOperationException>();
         }
 
         Command.CommandText = "SELECT a, b FROM managedAppenderIncompleteArray";
@@ -1468,7 +1680,7 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         {
             for (int i = 0; i < 10_000; i++)
             {
-                appender.CreateRow().AppendValue((int?)2).AppendValue(2).AppendDefault().EndRow();
+                appender.CreateRow().AppendValue((int?)2).AppendValue((int?)2).AppendDefault().EndRow();
             }
 
             appender.Clear();
@@ -1490,14 +1702,14 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
         {
             for (int i = 0; i < 10_000; i++)
             {
-                appender.CreateRow().AppendValue((int?)2).AppendValue(2).AppendDefault().EndRow();
+                appender.CreateRow().AppendValue((int?)2).AppendValue((int?)2).AppendDefault().EndRow();
             }
 
             appender.Clear();
 
             for (int i = 0; i < 5_000; i++)
             {
-                appender.CreateRow().AppendValue((int?)3).AppendValue(3).AppendDefault().EndRow();
+                appender.CreateRow().AppendValue((int?)3).AppendValue((int?)3).AppendDefault().EndRow();
             }
         }
 
@@ -1593,5 +1805,39 @@ public class DuckDBManagedAppenderTests(DuckDBDatabaseFixture db) : DuckDBTestBa
     private enum EnumNotValidValueTestEnum
     {
         NotValid = 12345,
+    }
+
+    // Each date or timestamp used to allocate several hundred bytes, because the infinity checks compared structs
+    // through ValueType.Equals.
+    [Fact]
+    public void AppendingDatesAndTimestampsDoesNotAllocatePerValue()
+    {
+        Command.CommandText = "CREATE TABLE managedAppenderDateAllocations(a TIMESTAMP, b DATE, c DATE, d TIMESTAMPTZ)";
+        Command.ExecuteNonQuery();
+
+        const int rows = 20_000;
+        var dateTime = new DateTime(2024, 1, 15, 12, 30, 45);
+        var state = (DateTime: (DateTime?)dateTime, DateOnly: (DateOnly?)DateOnly.FromDateTime(dateTime), Offset: (DateTimeOffset?)new DateTimeOffset(dateTime, TimeSpan.Zero));
+
+        using var appender = Connection.CreateAppender("managedAppenderDateAllocations");
+
+        long Append()
+        {
+            var before = GC.GetAllocatedBytesForCurrentThread();
+
+            for (var i = 0; i < rows; i++)
+            {
+                appender.AppendRow(state, static (row, value) => row.AppendValue(value.DateTime).AppendValue(value.DateTime).AppendValue(value.DateOnly).AppendValue(value.Offset));
+            }
+
+            return GC.GetAllocatedBytesForCurrentThread() - before;
+        }
+
+        // The first pass pays for one-time allocations such as the cached delegate.
+        Append();
+
+        // Before the fix this was about 2,400 bytes per row. A Release build allocates nothing; a Debug build
+        // boxes each value once in WriteValue, about 100 bytes per row here, so the limit leaves room for that.
+        Append().Should().BeLessThan(rows * 500);
     }
 }

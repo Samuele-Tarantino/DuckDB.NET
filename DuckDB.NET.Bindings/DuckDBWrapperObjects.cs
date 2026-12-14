@@ -90,6 +90,15 @@ public class DuckDBArrowOptions() : SafeHandleZeroOrMinusOneIsInvalid(true)
     }
 }
 
+public class DuckDBArrowConvertedSchema() : SafeHandleZeroOrMinusOneIsInvalid(true)
+{
+    protected override bool ReleaseHandle()
+    {
+        NativeMethods.Arrow.DuckDBDestroyArrowConvertedSchema(ref handle);
+        return true;
+    }
+}
+
 public class DuckDBErrorData() : SafeHandleZeroOrMinusOneIsInvalid(true)
 {
     public bool HasError => !IsInvalid && NativeMethods.ErrorData.DuckDBErrorDataHasError(this);
@@ -119,136 +128,6 @@ public class DuckDBDataChunk : SafeHandleZeroOrMinusOneIsInvalid
         NativeMethods.DataChunks.DuckDBDestroyDataChunk(ref handle);
         return true;
     }
-}
-
-public class DuckDBValue() : SafeHandleZeroOrMinusOneIsInvalid(true), IDuckDBValueReader
-{
-    private DuckDBValue[] childValues = [];
-
-    protected override bool ReleaseHandle()
-    {
-        foreach (var value in childValues)
-        {
-            value.Dispose();
-        }
-
-        NativeMethods.Value.DuckDBDestroyValue(ref handle);
-        return true;
-    }
-
-    internal void SetChildValues(DuckDBValue[] values)
-    {
-        childValues = values;
-    }
-
-    public bool IsNull() => NativeMethods.Value.DuckDBIsNullValue(this);
-
-    public T GetValue<T>()
-    {
-        var logicalType = NativeMethods.Value.DuckDBGetValueType(this);
-
-        //Logical type is part of the duckdb_value object and it shouldn't be released separately
-        //It will get released when the duckdb_value object is destroyed below.
-        var add = false;
-        logicalType.DangerousAddRef(ref add);
-
-        var duckDBType = NativeMethods.LogicalType.DuckDBGetTypeId(logicalType);
-
-        return duckDBType switch
-        {
-            DuckDBType.Boolean => Cast(NativeMethods.Value.DuckDBGetBool(this)),
-
-            DuckDBType.TinyInt => Cast(NativeMethods.Value.DuckDBGetInt8(this)),
-            DuckDBType.SmallInt => Cast(NativeMethods.Value.DuckDBGetInt16(this)),
-            DuckDBType.Integer => Cast(NativeMethods.Value.DuckDBGetInt32(this)),
-            DuckDBType.BigInt => Cast(NativeMethods.Value.DuckDBGetInt64(this)),
-
-            DuckDBType.UnsignedTinyInt => Cast(NativeMethods.Value.DuckDBGetUInt8(this)),
-            DuckDBType.UnsignedSmallInt => Cast(NativeMethods.Value.DuckDBGetUInt16(this)),
-            DuckDBType.UnsignedInteger => Cast(NativeMethods.Value.DuckDBGetUInt32(this)),
-            DuckDBType.UnsignedBigInt => Cast(NativeMethods.Value.DuckDBGetUInt64(this)),
-
-            DuckDBType.Float => Cast(NativeMethods.Value.DuckDBGetFloat(this)),
-            DuckDBType.Double => Cast(NativeMethods.Value.DuckDBGetDouble(this)),
-
-            DuckDBType.Decimal => Cast(decimal.Parse(NativeMethods.Value.DuckDBGetVarchar(this), NumberStyles.Any, CultureInfo.InvariantCulture)),
-
-            DuckDBType.Uuid => Cast(new Guid(NativeMethods.Value.DuckDBGetVarchar(this))),
-
-            DuckDBType.HugeInt => Cast(NativeMethods.Value.DuckDBGetHugeInt(this).ToBigInteger()),
-            DuckDBType.UnsignedHugeInt => Cast(NativeMethods.Value.DuckDBGetUHugeInt(this).ToBigInteger()),
-
-            DuckDBType.Varchar => Cast(NativeMethods.Value.DuckDBGetVarchar(this)),
-
-            DuckDBType.Date => Cast((DateOnly)DuckDBDateOnly.FromDuckDBDate(NativeMethods.Value.DuckDBGetDate(this))),
-            DuckDBType.Time => Cast((TimeOnly)NativeMethods.DateTimeHelpers.DuckDBFromTime(NativeMethods.Value.DuckDBGetTime(this))),
-            DuckDBType.TimeTz => Cast(GetTimeTzValue()),
-            DuckDBType.Interval => Cast((TimeSpan)NativeMethods.Value.DuckDBGetInterval(this)),
-            DuckDBType.Timestamp => Cast(GetTimestampValue(NativeMethods.Value.DuckDBGetTimestamp(this),DuckDBType.Timestamp)),
-            DuckDBType.TimestampS => Cast(GetTimestampValue(NativeMethods.Value.DuckDBGetTimestampS(this), DuckDBType.TimestampS)),
-            DuckDBType.TimestampMs => Cast(GetTimestampValue(NativeMethods.Value.DuckDBGetTimestampMs(this), DuckDBType.TimestampMs)),
-            DuckDBType.TimestampNs => Cast(GetTimestampValue(NativeMethods.Value.DuckDBGetTimestampNs(this), DuckDBType.TimestampNs)),
-            DuckDBType.TimestampTz => Cast(GetTimestampValue(NativeMethods.Value.DuckDBGetTimestamp(this), DuckDBType.TimestampTz)),
-            _ => throw new NotImplementedException($"Cannot read value of type {typeof(T).FullName}")
-        };
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static T Cast<TSource>(TSource value) => Unsafe.As<TSource, T>(ref value);
-    }
-
-    public Dictionary<TKey, TValue> GetMapValue<TKey, TValue>() where TKey : notnull
-    {
-        var result = new Dictionary<TKey, TValue>();
-
-        ulong entryCount = NativeMethods.Value.DuckDBGetMapSize(this);
-        for (ulong i = 0; i < entryCount; i++)
-        {
-            using var key = NativeMethods.Value.DuckDBGetMapKey(this, i);
-            using var value = NativeMethods.Value.DuckDBGetMapValue(this, i);
-
-            var keyValue = key.GetValue<TKey>();
-            var valueValue = value.GetValue<TValue>();
-
-            result.Add(keyValue, valueValue);
-        }
-
-        return result;
-    }
-
-    private DateTime GetTimestampValue(DuckDBTimestampStruct timestampStruct, DuckDBType duckDBType)
-    {
-        var additionalTicks = 0;
-
-        // The type-specific getters return values in their native units:
-        // - TimestampS: seconds
-        // - TimestampMs: milliseconds
-        // - TimestampNs: nanoseconds
-        // We need to convert to microseconds for DuckDBTimestamp.FromDuckDBTimestampStruct()
-        if (duckDBType == DuckDBType.TimestampNs)
-        {
-            additionalTicks = (int)(timestampStruct.Micros % 1000 / 100);
-            timestampStruct.Micros /= 1000;
-        }
-        if (duckDBType == DuckDBType.TimestampMs)
-        {
-            timestampStruct.Micros *= 1000;
-        }
-        if (duckDBType == DuckDBType.TimestampS)
-        {
-            timestampStruct.Micros *= 1000000;
-        }
-
-        var timestamp = DuckDBTimestamp.FromDuckDBTimestampStruct(timestampStruct);
-        return timestamp.ToDateTime().AddTicks(additionalTicks);
-    }
-
-    private DateTimeOffset GetTimeTzValue()
-    {
-        var timeTzStruct = NativeMethods.Value.DuckDBGetTimeTz(this);
-        var timeTz = NativeMethods.DateTimeHelpers.DuckDBFromTimeTz(timeTzStruct);
-        return new DateTimeOffset(timeTz.Time.ToDateTime(), TimeSpan.FromSeconds(timeTz.Offset));
-    }
-
 }
 
 public class DuckDBClientContext() : SafeHandleZeroOrMinusOneIsInvalid(true)

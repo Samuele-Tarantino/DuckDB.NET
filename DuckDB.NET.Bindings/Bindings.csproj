@@ -3,10 +3,27 @@
   <PropertyGroup>
     <Description>DuckDB Bindings for C#.</Description>
     <PackageReleaseNotes>
+- Irion 2.0.1.2: merged the official DuckDB.NET 2.0.1 release. The upstream breaking changes below apply to everyone who upgrades from 2.0.1.1-beta.1 or from DuckDB.NET 1.x. Targets .NET 10 only (the upstream .NET 8 and .NET 11 targets are not built). The native library always comes from the Irion.DuckDb.Native.Bridge package
+- Irion, kept on top of the official code: the bridge C API (DuckDB.NET.Native.Bridge), profiling and connection statistics, DuckDBCommand.StatementValidator, DuckDBType.SqlNull read as DBNull, map parameters (IDictionary), DuckDBValue.GetMapValue
 - Updated to DuckDB v2.0.1
 
+Upgrading from 1.x: https://duckdb.net/docs/upgrade-to-2.0.html
+All changes: https://duckdb.net/docs/release-notes/2.0.html
+
 New features:
-- Added binding for duckdb_create_bignum and the DuckDBBignum struct
+- DuckDBHugeInt and DuckDBUHugeInt can be created from an Int128 and a UInt128
+- DuckDBType has the DuckDB 1.5 types STRING_LITERAL, INTEGER_LITERAL, TIME_NS, GEOMETRY and VARIANT
+- A DuckDBCreateVarchar overload for UTF-8 bytes, which keeps NUL characters
+- Bindings for duckdb_prepared_statement_type, duckdb_clear_bindings, duckdb_create_varchar_length, duckdb_schema_from_arrow, duckdb_data_chunk_from_arrow, duckdb_destroy_arrow_converted_schema, and the replacement scan functions duckdb_add_replacement_scan, duckdb_replacement_scan_set_function_name, duckdb_replacement_scan_add_parameter and duckdb_replacement_scan_set_error
+
+Breaking changes:
+- DuckDB.NET.Bindings 2.0 needs DuckDB.NET.Data 2.0. DuckDB.NET.Data 1.x with Bindings 2.0 throws TypeLoadException at the first string append, so upgrade both packages together
+- DuckDBString.value and the nested type DuckDBString._value_e__Union are removed. Read a string with Length and Data, and build a short one with DuckDBString.TryCreateInlined. DuckDBStringInlined is internal
+- NativeMethods.Value.DuckDBCreateVarchar takes a non-nullable string. Use DuckDBCreateNullValue for NULL
+- DuckDBValue.GetValue&lt;T&gt; gives the value as its own type, as object, a nullable of it or an interface it implements, and throws InvalidCastException for any other T. It reinterpreted the value's memory as T. A HUGEINT or UHUGEINT is an Int128 or UInt128 unless T is BigInteger
+
+Fixes:
+- Some native function declarations were corrected to match duckdb.h
     </PackageReleaseNotes>
     <RootNamespace>DuckDB.NET.Native</RootNamespace>
     <RuntimeIdentifiers>win-x64;win-arm64;linux-x64;linux-arm64;osx</RuntimeIdentifiers>
