@@ -1,3 +1,4 @@
+using DuckDB.NET.Data.Profiling.Statistics;
 using System.Threading;
 
 namespace DuckDB.NET.Data.PreparedStatement;
@@ -87,7 +88,7 @@ internal sealed class PreparedStatementEntry : IDisposable
     /// Binds the parameters and executes. The bindings of the previous execution are cleared first, so a named
     /// parameter that is no longer in the collection is reported as missing instead of keeping its old value.
     /// </summary>
-    public DuckDBResult Execute(DuckDBParameterCollection parameters, bool useStreamingMode, DuckDBNativeConnection connection)
+    public DuckDBResult Execute(DuckDBParameterCollection parameters, bool useStreamingMode, DuckDBNativeConnection connection, StatementProfiler? profiler = null)
     {
         if (!NativeMethods.PreparedStatements.DuckDBClearBindings(statement).IsSuccess())
         {
@@ -98,7 +99,7 @@ internal sealed class PreparedStatementEntry : IDisposable
         PreparedStatement.BindParameters(statement, parameters, this);
         ExecutionCount++;
 
-        return PreparedStatement.Execute(statement, useStreamingMode, connection);
+        return PreparedStatement.Execute(statement, useStreamingMode, connection, profiler);
     }
 
     public (DuckDBLogicalType LogicalType, DuckDBType Type) GetParameterType(long index) =>

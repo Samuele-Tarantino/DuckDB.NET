@@ -1,3 +1,4 @@
+using DuckDB.NET.Data.Profiling.Statistics;
 ﻿using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
@@ -291,16 +292,25 @@ public class DuckDBCommand : DbCommand
             yield break;
         }
 
+        // A prepared command holds one statement: a query profiler of one statement, as PrepareMultiple makes for it.
+        _ = ConnectionStatistics.TryGetFor(nativeConnection, out var stats);
+        var queryProfiler = stats?.CreateQueryProfiler(1);
+        var statementProfiler = queryProfiler?.CreateStatementProfiler(0);
+        queryProfiler?.StartTimer();
+        statementProfiler?.StartTimer();
+
         DuckDBResult queryResult;
         try
         {
             StatementValidator?.Invoke(entry.StatementType);
-            queryResult = entry.Execute(parameterCollection, useStreamingMode, nativeConnection);
+            queryResult = entry.Execute(parameterCollection, useStreamingMode, nativeConnection, statementProfiler);
         }
         finally
         {
             // The result does not need the statement, so it is free again before the result is read.
             entry.Return();
+            statementProfiler?.StopTimer();
+            queryProfiler?.StopTimer();
         }
 
         yield return new StatementResult(queryResult, entry.StatementType);

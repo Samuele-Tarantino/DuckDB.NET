@@ -1268,4 +1268,48 @@ public class ProfilingTests(DuckDBDatabaseFixture db) : DuckDBTestBase(db)
             Connection.DisableProfiling();
         }
     }
+
+    [Fact]
+    public void PreparedCommandExecutionsAreProfiled()
+    {
+        Connection.EnableProfiling(new ProfilingOptions
+        {
+            Coverage = DuckDBProfilingCoverage.All,
+            Format = DuckDBProfilingFormat.Json,
+            Mode = DuckDBProfilingMode.Standard
+        });
+
+        try
+        {
+            AssertPreparedExecutionsAreProfiled();
+        }
+        finally
+        {
+            try { Connection.DisableProfiling(true); } catch { }
+        }
+    }
+
+    private void AssertPreparedExecutionsAreProfiled()
+    {
+        Connection.ResetStatistics();
+
+        Command.CommandText = "SELECT $1::INTEGER;";
+        Command.Parameters.Add(new DuckDBParameter(1));
+        Command.Prepare();
+
+        for (var i = 0; i < 3; i++)
+        {
+            using var reader = Command.ExecuteReader();
+            while (reader.Read()) { }
+        }
+
+        var summary = Connection.RetrieveStatistics();
+        summary.QueryCount.Should().Be(3);
+
+        foreach (var query in summary.QuerySummaryList)
+        {
+            query.State.Should().Be(DuckDBState.Success);
+            query.StatementSummaries.Should().ContainSingle().Which.State.Should().Be(DuckDBState.Success);
+        }
+    }
 }
